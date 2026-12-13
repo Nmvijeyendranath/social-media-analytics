@@ -136,7 +136,17 @@ function betweennessCentrality(nodes: string[], adjacency: Map<string, DatasetEd
   return scores;
 }
 
+const statsCache = new WeakMap<DatasetBundle, ReturnType<typeof computeNetworkStats>>();
+
 function networkStats(bundle: DatasetBundle) {
+  const cached = statsCache.get(bundle);
+  if (cached) return cached;
+  const computed = computeNetworkStats(bundle);
+  statsCache.set(bundle, computed);
+  return computed;
+}
+
+function computeNetworkStats(bundle: DatasetBundle) {
   const { out, undirected } = buildAdjacency(bundle);
   const ids = bundle.nodes.map(node => node.user_id);
   const inCount = new Map(ids.map(id => [id, 0]));
@@ -331,59 +341,90 @@ function selectSeeds(nodes: ReturnType<typeof getDatasetAnalysis>["nodes"], stra
   return scored.slice(0, k).map(node => node.user_id);
 }
 
-function simulateDiffusion(bundle: DatasetBundle, seeds: string[], probability: number, random: () => number) {
-  const { out } = buildAdjacency(bundle);
+function simulateDiffusion(
+  out: Map<string, DatasetEdge[]>,
+  seeds: string[],
+  probability: number,
+  random: () => number,
+) {
   const active = new Set(seeds);
   const frontier = [...seeds];
   const curve = [active.size];
+  const waves: string[][] = [[...seeds]];
+  const activationEdges: Array<{ source: string; target: string; round: number }> = [];
   let rounds = 0;
   while (frontier.length && rounds < 12) {
     const next: string[] = [];
+    const roundNumber = rounds + 1;
     for (const source of frontier) {
       for (const edge of out.get(source) ?? []) {
         if (!active.has(edge.target) && random() < probability) {
           active.add(edge.target);
           next.push(edge.target);
+          activationEdges.push({ source, target: edge.target, round: roundNumber });
         }
       }
     }
     if (!next.length) break;
     frontier.splice(0, frontier.length, ...next);
+    waves.push(next);
     curve.push(active.size);
     rounds += 1;
   }
-  return { reached: active.size, rounds, curve };
+  return { reached: active.size, rounds, curve, waves, activationEdges };
 }
 
-export function simulateStrategies(datasetId: string, input: { seedBudget: number; trials: number; activationProbability: number; run?: number }) {
+export function simulateStrategies(
+  datasetId: string,
+  input: { seedBudget: number; trials: number; activationProbability: number; run?: number },
+) {
   const bundle = requireBundle(datasetId);
-  const allCentrality = networkStats(bundle).centrality;
+  const { out, centrality } = networkStats(bundle);
   const allNodes = bundle.nodes.map(node => ({
     ...node,
     color: brandColor(node.community_label),
-    ...allCentrality.get(node.user_id)!,
+    ...centrality.get(node.user_id)!,
   }));
-  const rankedNodes = [...allNodes].sort((a, b) => (b.betweenness + b.inDegree / 10 + b.outDegree / 10) - (a.betweenness + a.inDegree / 10 + a.outDegree / 10));
+  const nodeById = new Map(allNodes.map(node => [node.user_id, node]));
+  const rankedNodes = [...allNodes].sort(
+    (a, b) =>
+      b.betweenness + b.inDegree / 10 + b.outDegree / 10 - (a.betweenness + a.inDegree / 10 + a.outDegree / 10),
+  );
   const strategies = [
     { id: "random", label: "Random baseline" },
     { id: "degree", label: "Degree-based" },
     { id: "centrality", label: "Centrality-based" },
     { id: "community", label: "Community-aware" },
   ];
+
   const results = strategies.map((strategy, strategyIndex) => {
-    const spreads: number[] = [];
-    let representativeCurve: number[] = [];
+    const trialOutputs: Array<{
+      seeds: string[];
+      reached: number;
+      curve: number[];
+      waves: string[][];
+      activationEdges: Array<{ source: string; target: string; round: number }>;
+    }> = [];
     for (let trial = 0; trial < input.trials; trial += 1) {
       const random = seededRandom(139 + strategyIndex * 997 + trial * 31 + (input.run ?? 0) * 104729);
-      const seeds = selectSeeds(rankedNodes, strategy.id, Math.min(input.seedBudget, rankedNodes.length), strategy.id === "random" ? random : () => 0.5);
-      const simulation = simulateDiffusion(bundle, seeds, input.activationProbability, random);
-      spreads.push(simulation.reached);
-      if (trial === 0) representativeCurve = simulation.curve;
+      const seeds = selectSeeds(
+        rankedNodes,
+        strategy.id,
+        Math.min(input.seedBudget, rankedNodes.length),
+        strategy.id === "random" ? random : () => 0.5,
+      );
+      const simulation = simulateDiffusion(out, seeds, input.activationProbability, random);
+      trialOutputs.push({ seeds, ...simulation });
     }
+    const spreads = trialOutputs.map(item => item.reached);
     const average = spreads.reduce((sum, value) => sum + value, 0) / Math.max(spreads.length, 1);
     const variance = spreads.reduce((sum, value) => sum + (value - average) ** 2, 0) / Math.max(spreads.length, 1);
-    const seeds = selectSeeds(rankedNodes, strategy.id, Math.min(input.seedBudget, rankedNodes.length), () => 0.5);
-    const communityCoverage = new Set(seeds.map(seed => bundle.nodes.find(node => node.user_id === seed)?.community_label)).size;
+    // Pick the trial closest to the mean spread so the visualized cascade is representative
+    const representative = [...trialOutputs].sort(
+      (a, b) => Math.abs(a.reached - average) - Math.abs(b.reached - average),
+    )[0] ?? trialOutputs[0];
+    const seeds = representative?.seeds ?? [];
+    const communityCoverage = new Set(seeds.map(seed => nodeById.get(seed)?.community_label)).size;
     return {
       ...strategy,
       averageSpread: Math.round(average * 10) / 10,
@@ -392,17 +433,65 @@ export function simulateStrategies(datasetId: string, input: { seedBudget: numbe
       variability: Math.round(Math.sqrt(variance) * 10) / 10,
       communityCoverage,
       seeds,
-      curve: representativeCurve,
+      curve: representative?.curve ?? [seeds.length],
+      waves: representative?.waves ?? [seeds],
+      activationEdges: representative?.activationEdges ?? [],
     };
   });
-  return { datasetId, parameters: input, results, winner: [...results].sort((a, b) => b.averageSpread - a.averageSpread)[0]?.id };
+
+  // Build a shared visual subgraph that guarantees all strategy seeds, early-wave activations, and key hubs appear
+  const visualIds = new Set<string>();
+  const addVisualId = (id: string, limit = 125) => {
+    if (visualIds.size < limit && nodeById.has(id)) visualIds.add(id);
+  };
+  for (const res of results) {
+    for (const seed of res.seeds) addVisualId(seed, 125);
+  }
+  for (const res of results) {
+    for (const wave of res.waves.slice(1, 4)) {
+      for (const id of wave) addVisualId(id, 110);
+    }
+  }
+  for (const node of rankedNodes) addVisualId(node.user_id, 115);
+
+  const visibleNodes = Array.from(visualIds).map(id => nodeById.get(id)!);
+  const activationKeySet = new Set<string>();
+  for (const res of results) {
+    for (const edge of res.activationEdges) {
+      if (visualIds.has(edge.source) && visualIds.has(edge.target)) {
+        activationKeySet.add(`${edge.source}\u0000${edge.target}`);
+      }
+    }
+  }
+  const visibleEdges = bundle.edges
+    .filter(edge => visualIds.has(edge.source) && visualIds.has(edge.target))
+    .sort((a, b) => {
+      const aAct = activationKeySet.has(`${a.source}\u0000${a.target}`) ? 1 : 0;
+      const bAct = activationKeySet.has(`${b.source}\u0000${b.target}`) ? 1 : 0;
+      return bAct - aAct || b.weight - a.weight;
+    })
+    .slice(0, 340);
+
+  return {
+    datasetId,
+    parameters: input,
+    totalNodes: bundle.nodes.length,
+    results,
+    winner: [...results].sort((a, b) => b.averageSpread - a.averageSpread)[0]?.id,
+    graph: {
+      nodes: visibleNodes,
+      edges: visibleEdges,
+    },
+  };
 }
 
-export function resilienceReport(datasetId: string) {
+export function resilienceReport(datasetId: string, removalPercent = 5) {
   const bundle = requireBundle(datasetId);
   const { undirected, centrality } = networkStats(bundle);
   const ids = bundle.nodes.map(node => node.user_id);
+  const clampedPct = Math.max(1, Math.min(35, removalPercent));
   const original = weakComponents(ids, undirected);
+  const originalIsolated = original.filter(comp => comp.length === 1).length;
   const rankedDegree = [...ids].sort((a, b) => (centrality.get(b)?.degree ?? 0) - (centrality.get(a)?.degree ?? 0));
   const rankedBridge = [...ids].sort((a, b) => (centrality.get(b)?.betweenness ?? 0) - (centrality.get(a)?.betweenness ?? 0));
   const randomGenerator = seededRandom(202603);
@@ -411,24 +500,142 @@ export function resilienceReport(datasetId: string) {
     const swapIndex = Math.floor(randomGenerator() * (index + 1));
     [random[index], random[swapIndex]] = [random[swapIndex], random[index]];
   }
+
+  const removeCountFor = (pctValue: number) =>
+    pctValue <= 0 ? 0 : Math.max(1, Math.min(ids.length - 1, Math.ceil(ids.length * (pctValue / 100))));
+
+  const k = removeCountFor(clampedPct);
   const scenarios = [
-    { id: "degree", label: "Remove high-degree nodes", removed: rankedDegree.slice(0, Math.max(1, Math.ceil(ids.length * 0.05))) },
-    { id: "bridge", label: "Remove high-betweenness nodes", removed: rankedBridge.slice(0, Math.max(1, Math.ceil(ids.length * 0.05))) },
-    { id: "random", label: "Remove a fixed random-like sample", removed: random.slice(0, Math.max(1, Math.ceil(ids.length * 0.05))) },
+    { id: "degree", label: "Remove high-degree nodes", removed: rankedDegree.slice(0, k) },
+    { id: "bridge", label: "Remove high-betweenness nodes", removed: rankedBridge.slice(0, k) },
+    { id: "random", label: "Remove random baseline", removed: random.slice(0, k) },
   ];
+
+  // Progressive retention curve across removal intensities
+  const stepPercents = Array.from(new Set([0, 2, 5, 10, 15, 20, 25, 30, clampedPct])).sort((a, b) => a - b);
+  const baselineLargest = Math.max(original[0]?.length ?? 1, 1);
+  const curve = stepPercents.map(percent => {
+    const count = removeCountFor(percent);
+    const degComp = weakComponents(ids, undirected, new Set(rankedDegree.slice(0, count)));
+    const brgComp = weakComponents(ids, undirected, new Set(rankedBridge.slice(0, count)));
+    const rndComp = weakComponents(ids, undirected, new Set(random.slice(0, count)));
+    return {
+      percent,
+      removedCount: count,
+      degreeLargestPct: Math.round(((degComp[0]?.length ?? 0) / baselineLargest) * 1000) / 10,
+      bridgeLargestPct: Math.round(((brgComp[0]?.length ?? 0) / baselineLargest) * 1000) / 10,
+      randomLargestPct: Math.round(((rndComp[0]?.length ?? 0) / baselineLargest) * 1000) / 10,
+      degreeComponents: degComp.length,
+      bridgeComponents: brgComp.length,
+      randomComponents: rndComp.length,
+    };
+  });
+
+  const scenarioDetails = scenarios.map(scenario => {
+    const removedSet = new Set(scenario.removed);
+    const components = weakComponents(ids, undirected, removedSet);
+    const componentByNode = new Map<string, { componentIndex: number; componentSize: number }>();
+    components.forEach((comp, componentIndex) => {
+      for (const nodeId of comp) {
+        componentByNode.set(nodeId, { componentIndex, componentSize: comp.length });
+      }
+    });
+    const survivingEdges = bundle.edges.filter(edge => !removedSet.has(edge.source) && !removedSet.has(edge.target)).length;
+    const isolatedNodes = components.filter(comp => comp.length === 1).length;
+    const largest = components[0]?.length ?? 0;
+    return {
+      id: scenario.id,
+      label: scenario.label,
+      removedCount: scenario.removed.length,
+      removedNodes: scenario.removed,
+      componentCount: components.length,
+      largestComponent: largest,
+      largestComponentPct: Math.round((largest / baselineLargest) * 1000) / 10,
+      survivingEdges,
+      survivingEdgesPct: Math.round((survivingEdges / Math.max(bundle.edges.length, 1)) * 1000) / 10,
+      isolatedNodes,
+      fragmentation: Math.round((components.length / Math.max(original.length, 1)) * 100) / 100,
+      componentSizes: components.slice(0, 8).map(comp => comp.length),
+      componentByNode,
+      removedSet,
+    };
+  });
+
+  // Build visual subgraph capturing attacked nodes, their immediate bridges/neighbors, and fragmented islands
+  const nodeById = new Map(
+    bundle.nodes.map(node => [
+      node.user_id,
+      { ...node, color: brandColor(node.community_label), ...centrality.get(node.user_id)! },
+    ]),
+  );
+  const visualIds = new Set<string>();
+  const addVisual = (id: string, limit = 120) => {
+    if (visualIds.size < limit && nodeById.has(id)) visualIds.add(id);
+  };
+  for (const detail of scenarioDetails) {
+    for (const id of detail.removedNodes.slice(0, 22)) addVisual(id, 120);
+  }
+  // Include neighbors of removed nodes so severed links and isolated fragments appear clearly
+  const snapshotSeeds = Array.from(visualIds);
+  for (const id of snapshotSeeds) {
+    for (const neighbor of Array.from(undirected.get(id) ?? []).slice(0, 3)) {
+      addVisual(neighbor, 110);
+    }
+  }
+  for (const id of rankedBridge) addVisual(id, 120);
+
+  const scenarioById = new Map(scenarioDetails.map(item => [item.id, item]));
+  const baselineCompMap = new Map<string, { componentIndex: number; componentSize: number }>();
+  original.forEach((comp, componentIndex) => {
+    for (const nodeId of comp) baselineCompMap.set(nodeId, { componentIndex, componentSize: comp.length });
+  });
+
+  const visibleNodes = Array.from(visualIds).map(id => {
+    const base = nodeById.get(id)!;
+    const getStatus = (scenarioId: string) => {
+      const detail = scenarioById.get(scenarioId)!;
+      if (detail.removedSet.has(id)) {
+        return { removed: true, componentIndex: -1, componentSize: 0 };
+      }
+      const comp = detail.componentByNode.get(id) ?? { componentIndex: 0, componentSize: 1 };
+      return { removed: false, ...comp };
+    };
+    return {
+      ...base,
+      scenarioState: {
+        baseline: { removed: false, ...(baselineCompMap.get(id) ?? { componentIndex: 0, componentSize: 1 }) },
+        degree: getStatus("degree"),
+        bridge: getStatus("bridge"),
+        random: getStatus("random"),
+      },
+    };
+  });
+
+  const allRemovedAny = new Set(scenarioDetails.flatMap(detail => detail.removedNodes.slice(0, 22)));
+  const visibleEdges = bundle.edges
+    .filter(edge => visualIds.has(edge.source) && visualIds.has(edge.target))
+    .sort((a, b) => {
+      const aTouch = allRemovedAny.has(a.source) || allRemovedAny.has(a.target) ? 1 : 0;
+      const bTouch = allRemovedAny.has(b.source) || allRemovedAny.has(b.target) ? 1 : 0;
+      return bTouch - aTouch || b.weight - a.weight;
+    })
+    .slice(0, 340);
+
   return {
-    original: { componentCount: original.length, largestComponent: original[0]?.length ?? 0 },
-    scenarios: scenarios.map(scenario => {
-      const components = weakComponents(ids, undirected, new Set(scenario.removed));
-      return {
-        id: scenario.id,
-        label: scenario.label,
-        removedCount: scenario.removed.length,
-        componentCount: components.length,
-        largestComponent: components[0]?.length ?? 0,
-        fragmentation: Math.round((components.length / Math.max(original.length, 1)) * 100) / 100,
-      };
-    }),
+    removalPercent: clampedPct,
+    original: {
+      componentCount: original.length,
+      largestComponent: original[0]?.length ?? 0,
+      totalNodes: ids.length,
+      totalEdges: bundle.edges.length,
+      isolatedCount: originalIsolated,
+    },
+    curve,
+    scenarios: scenarioDetails.map(({ componentByNode: _c, removedSet: _r, ...rest }) => rest),
+    graph: {
+      nodes: visibleNodes,
+      edges: visibleEdges,
+    },
   };
 }
 
@@ -493,10 +700,15 @@ export function analyzeUploadedCsv(csvText: string, filename: string) {
   const bundle = { nodes, edges };
   const { centrality, undirected } = networkStats(bundle);
   const enrichedNodes = nodes.map(node => ({ ...node, color: brandColor(node.community_label), ...centrality.get(node.user_id)! }));
-  const topNodes = [...enrichedNodes].sort((a, b) => (b.betweenness + b.inDegree + b.outDegree) - (a.betweenness + a.inDegree + a.outDegree)).slice(0, 12);
+  const ranked = [...enrichedNodes].sort((a, b) => (b.betweenness + b.inDegree + b.outDegree) - (a.betweenness + a.inDegree + a.outDegree));
+  const topNodes = ranked.slice(0, 16);
+  const graphNodes = ranked.slice(0, Math.min(90, ranked.length));
   const components = weakComponents(ids, undirected);
-  const visibleIds = new Set(topNodes.map(node => node.user_id));
-  const graphEdges = edges.filter(edge => visibleIds.has(edge.source) && visibleIds.has(edge.target)).slice(0, 260);
+  const visibleIds = new Set(graphNodes.map(node => node.user_id));
+  const graphEdges = edges
+    .filter(edge => visibleIds.has(edge.source) && visibleIds.has(edge.target))
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 260);
   const uploadId = `upload_${randomUUID()}`;
   uploadedBundles.set(uploadId, bundle);
   while (uploadedBundles.size > 20) {
@@ -529,7 +741,7 @@ export function analyzeUploadedCsv(csvText: string, filename: string) {
       averageWeight: Math.round((edges.reduce((sum, edge) => sum + edge.weight, 0) / Math.max(edges.length, 1)) * 10) / 10,
     },
     nodes: topNodes,
-    graph: { nodes: topNodes, edges: graphEdges },
+    graph: { nodes: graphNodes, edges: graphEdges },
     communities: Array.from(new Set(nodes.map(node => node.community_label))).map(label => ({ label, count: nodes.filter(node => node.community_label === label).length, color: brandColor(label) })).sort((a, b) => b.count - a.count),
     method: "Directed degree, Brandes betweenness, reachable closeness, undirected local clustering, deterministic label-propagation communities for uploads",
     nodeCount: nodes.length,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { analyzeUploadedCsv, getDatasetAnalysis, listDatasets, simulateStrategies } from "./analytics";
+import { analyzeUploadedCsv, getDatasetAnalysis, listDatasets, resilienceReport, simulateStrategies } from "./analytics";
 
 describe("Social Media Analytics dataset analytics", () => {
   it("lists the supplied datasets with real counts", () => {
@@ -36,5 +36,34 @@ describe("Social Media Analytics dataset analytics", () => {
     expect(result.graph.edges).toEqual(expect.arrayContaining([
       expect.objectContaining({ source: "alpha", target: "beta", weight: 3 }),
     ]));
+  });
+
+  it("returns cascade waves, activation edges, and visual graph containing all strategy seeds", () => {
+    const result = simulateStrategies("email_collaboration", { seedBudget: 4, trials: 6, activationProbability: 0.25 });
+    expect(result.graph.nodes.length).toBeGreaterThan(10);
+    const visualIds = new Set(result.graph.nodes.map(node => node.user_id));
+    for (const strategy of result.results) {
+      expect(strategy.waves.length).toBeGreaterThanOrEqual(1);
+      expect(strategy.waves[0]).toEqual(strategy.seeds);
+      for (const seed of strategy.seeds) {
+        expect(visualIds.has(seed)).toBe(true);
+      }
+    }
+  });
+
+  it("computes resilience fragmentation curve, removed nodes, and per-scenario graph states", () => {
+    const report = resilienceReport("social_mentions", 10);
+    expect(report.removalPercent).toBe(10);
+    expect(report.curve.length).toBeGreaterThanOrEqual(6);
+    expect(report.scenarios).toHaveLength(3);
+    for (const scenario of report.scenarios) {
+      expect(scenario.removedNodes).toHaveLength(scenario.removedCount);
+      expect(scenario.survivingEdgesPct).toBeGreaterThanOrEqual(0);
+      expect(scenario.survivingEdgesPct).toBeLessThanOrEqual(100);
+    }
+    expect(report.graph.nodes.length).toBeGreaterThan(10);
+    expect(report.graph.nodes[0]).toHaveProperty("scenarioState.degree");
+    expect(report.graph.nodes[0]).toHaveProperty("scenarioState.bridge");
+    expect(report.graph.nodes[0]).toHaveProperty("scenarioState.random");
   });
 });

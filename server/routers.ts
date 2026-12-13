@@ -58,8 +58,8 @@ export const appRouter = router({
       }))
       .query(({ input }) => simulateStrategies(input.datasetId, input)),
     resilience: publicProcedure
-      .input(z.object({ datasetId: z.string().min(1) }))
-      .query(({ input }) => resilienceReport(input.datasetId)),
+      .input(z.object({ datasetId: z.string().min(1), removalPercent: z.number().min(1).max(35).default(5) }))
+      .query(({ input }) => resilienceReport(input.datasetId, input.removalPercent)),
     uploadAnalyze: publicProcedure
       .input(z.object({ filename: z.string().min(1).max(180), csvText: z.string().min(20).max(50_000_000) }))
       .mutation(async ({ input }) => {

@@ -1,6 +1,8 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { jsPDF } from "jspdf";
 import { trpc } from "@/lib/trpc";
+import { SeedSimulationView } from "@/components/SeedSimulationView";
+import { ResilienceView } from "@/components/ResilienceView";
 import {
   Activity, ArrowDown, ArrowUpRight, BarChart3, BookOpen, Bot, ChevronRight, CircleHelp, Database,
   Download, FileUp, GitBranch, GripVertical, Layers3, Menu, Maximize2, Mic, MicOff, Minimize2, Network, PanelLeftClose,
@@ -69,6 +71,10 @@ export default function Home() {
   const [speaking, setSpeaking] = useState(false);
   const [speakingMessage, setSpeakingMessage] = useState<string | null>(null);
   const [simulationRun, setSimulationRun] = useState(0);
+  const [seedBudget, setSeedBudget] = useState(4);
+  const [activationProbability, setActivationProbability] = useState(0.22);
+  const [simulationTrials, setSimulationTrials] = useState(14);
+  const [removalPercent, setRemovalPercent] = useState(5);
   const [selectedNode, setSelectedNode] = useState<any>(null);
   const [audienceSearch, setAudienceSearch] = useState("");
   const dragRef = useRef(false);
@@ -81,9 +87,21 @@ export default function Home() {
   const datasets = trpc.datasets.list.useQuery();
   const analysis = trpc.datasets.analysis.useQuery({ datasetId });
   const activeDatasetId = uploadResult?.uploadId ?? datasetId;
-  const simulationInput = useMemo(() => ({ datasetId: activeDatasetId, seedBudget: 4, trials: 14, activationProbability: 0.22, run: simulationRun }), [activeDatasetId, simulationRun]);
+  const simulationInput = useMemo(
+    () => ({
+      datasetId: activeDatasetId,
+      seedBudget,
+      trials: simulationTrials,
+      activationProbability,
+      run: simulationRun,
+    }),
+    [activeDatasetId, seedBudget, simulationTrials, activationProbability, simulationRun],
+  );
   const simulation = trpc.datasets.simulate.useQuery(simulationInput, { enabled: section === "simulation" });
-  const resilience = trpc.datasets.resilience.useQuery({ datasetId: activeDatasetId }, { enabled: section === "resilience" });
+  const resilience = trpc.datasets.resilience.useQuery(
+    { datasetId: activeDatasetId, removalPercent },
+    { enabled: section === "resilience" },
+  );
   const upload = trpc.datasets.uploadAnalyze.useMutation({ onSuccess: result => { setUploadResult(result); setSelectedNode(null); setInsight(""); setAudienceSearch(""); setSection("overview"); }, onError: error => setShareStatus(error.message) });
   const insightMutation = trpc.ai.insights.useMutation({ onSuccess: result => setInsight(result.answer), onError: error => setShareStatus(error.message) });
   const stopSpeaking = () => { if (typeof window !== "undefined" && "speechSynthesis" in window) window.speechSynthesis.cancel(); utteranceRef.current = null; setSpeaking(false); setSpeakingMessage(null); };
@@ -124,6 +142,15 @@ export default function Home() {
       else window.sessionStorage.removeItem("sna-active-upload");
     } catch { setShareStatus("This browser could not save the active upload for this tab."); }
   }, [uploadResult]);
+
+  useEffect(() => {
+    if (!uploadResult) return;
+    const expiredMessage = simulation.error?.message ?? resilience.error?.message ?? "";
+    if (expiredMessage.includes("Unknown or expired dataset")) {
+      setUploadResult(null);
+      setShareStatus("Previous upload expired after server restart; switched to sample dataset.");
+    }
+  }, [uploadResult, simulation.error, resilience.error]);
 
   useEffect(() => {
     if (!chatContentRef.current) return;
@@ -268,9 +295,46 @@ export default function Home() {
 
           {section === "audiences" && <><SectionTitle eyebrow="AUDIENCE EXPLORER" title="Compare actors without losing the graph." description="Rankings are a starting point. Use the community labels, direction, and bridge score together before choosing a target." /><div className="filter-line"><div className="search-box"><Search size={16} /><input value={audienceSearch} onChange={event => setAudienceSearch(event.target.value)} placeholder="Search priority actors or segments" aria-label="Search priority actors or segments" /></div><span className="result-count">Showing {filteredNodes.length} of {current?.nodes.length ?? 0} priority actors</span></div><div className="analysis-chart-grid"><section className="panel chart-panel"><div className="panel-head"><div><span className="panel-kicker">BRIDGE SCORE</span><h2>Top actors to investigate</h2></div><GitBranch size={18} className="panel-icon" /></div><div className="horizontal-chart">{current?.nodes.slice(0, 6).map(node => <div className="chart-row" key={node.user_id}><div><span>{node.user_id}</span><strong>{number(node.betweenness)}</strong></div><div className="chart-track"><i style={{ width: `${(node.betweenness / Math.max(current?.nodes[0]?.betweenness ?? 1, 1)) * 100}%`, background: node.color }} /></div></div>)}</div></section><section className="panel chart-panel"><div className="panel-head"><div><span className="panel-kicker">COMMUNITY MIX</span><h2>Reach across segments</h2></div><BarChart3 size={18} className="panel-icon" /></div><div className="community-chart">{current?.communities.slice(0, 8).map(community => <div className="community-column" key={community.label}><div className="column-value">{community.count}</div><div className="column-track"><i style={{ height: `${(community.count / Math.max(...(current?.communities.map(item => item.count) ?? [1]))) * 100}%`, background: community.color }} /></div><span>{community.label.replace("segment_", "S")}</span></div>)}</div></section></div><section className="panel table-panel"><div className="table-scroll"><table><thead><tr><th>Rank</th><th>Actor</th><th>Community</th><th>In-degree</th><th>Out-degree</th><th>Bridge score</th><th>Clustering</th></tr></thead><tbody>{filteredNodes.map((node, index) => <tr key={node.user_id}><td className="muted-cell">{String(index + 1).padStart(2, "0")}</td><td><div className="table-person"><span className="mini-avatar" style={{ background: node.color }}>{node.user_id.slice(-2)}</span><strong>{node.user_id}</strong></div></td><td><span className="community-tag" style={{ borderColor: `${node.color}66`, color: node.color }}>{node.community_label.replace("segment_", "segment ")}</span></td><td>{number(node.inDegree)}</td><td>{number(node.outDegree)}</td><td><strong>{number(node.betweenness)}</strong></td><td>{number(node.clustering)}</td></tr>)}</tbody></table>{filteredNodes.length === 0 && <div className="empty-state"><Search size={20} /><strong>No actors match “{audienceSearch}”</strong><span>Try part of an actor ID or community name.</span></div>}</div></section></>}
 
-          {section === "simulation" && <><SectionTitle eyebrow="INFLUENCE EXPERIMENT" title="Test the seed strategy before you commit." description="Each strategy gets the same seed budget and is tested against the active network. Use the results as a hypothesis, then validate with a real campaign test." /><div className="experiment-controls panel"><div><span className="panel-kicker">PARAMETERS</span><strong>Independent Cascade-style simulation</strong><span>14 trials · 4 seeds · 22% activation probability</span></div><button className="primary-button" onClick={() => setSimulationRun(value => value + 1)} disabled={simulation.isFetching}><Play size={16} />{simulation.isFetching ? "Running…" : "Run new trials"}</button></div>{simulation.error && <div className="error-box">Simulation failed: {simulation.error.message}</div>}{simulation.isPending && <div className="empty-state"><Activity size={20} /><strong>Running the network experiment…</strong><span>Comparing the four seed strategies.</span></div>}<div className="simulation-grid">{simulation.data?.results.map((result, index) => { const isWinner = result.id === simulation.data?.winner; return <section className={`panel strategy-card ${isWinner ? "recommended" : ""}`} key={`${result.id}-${simulationRun}`}><div className="strategy-head"><div><span className="panel-kicker">{isWinner ? "TOP RESULT IN THIS RUN" : result.id === "community" ? "COMMUNITY-AWARE" : `STRATEGY 0${index + 1}`}</span><h2>{result.label}</h2></div>{isWinner && <span className="recommend-tag">Highest average reach</span>}</div><div className="big-spread">{number(result.averageSpread)}<span>average users reached</span></div><div className="spread-bar"><i style={{ width: `${(result.averageSpread / Math.max(current?.meta.nodeCount ?? 1, 1)) * 100}%` }} /></div><div className="strategy-stats"><span><strong>{number(result.minSpread)}–{number(result.maxSpread)}</strong> range</span><span><strong>{number(result.variability)}</strong> variability</span><span><strong>{number(result.communityCoverage)}</strong> communities</span></div><div className="seed-list">{result.seeds.map(seed => <span key={seed}>{seed}</span>)}</div></section>; })}</div></>}
+          {section === "simulation" && (
+            <>
+              <SectionTitle
+                eyebrow="INFLUENCE EXPERIMENT"
+                title="Test the seed strategy before you commit."
+                description="Compare Degree-based, Centrality-based, Community-aware, and Random baseline strategies on the live network graph and trace how activation waves propagate."
+              />
+              <SeedSimulationView
+                data={simulation.data as any}
+                isPending={simulation.isPending}
+                isFetching={simulation.isFetching}
+                errorMessage={simulation.error?.message}
+                seedBudget={seedBudget}
+                activationProbability={activationProbability}
+                trials={simulationTrials}
+                onChangeSeedBudget={setSeedBudget}
+                onChangeProbability={setActivationProbability}
+                onChangeTrials={setSimulationTrials}
+                onRerun={() => setSimulationRun(value => value + 1)}
+              />
+            </>
+          )}
 
-          {section === "resilience" && <><SectionTitle eyebrow="NETWORK RESILIENCE" title="See what breaks the network first." description="Compare targeted removals with a repeatable random baseline. Fragmentation measures network structure; it does not predict real-world failure." />{resilience.error && <div className="error-box">Resilience analysis failed: {resilience.error.message}</div>}{resilience.isPending && <div className="empty-state"><ShieldCheck size={20} /><strong>Measuring network resilience…</strong><span>Testing targeted and random node removals.</span></div>}<div className="resilience-callout"><ShieldCheck size={20} /><div><strong>Baseline: {resilience.data?.original.largestComponent ?? "—"} nodes in the largest component</strong><span>Each scenario removes about 5% of nodes and measures the remaining weakly connected structure.</span></div></div><section className="panel resilience-chart"><div className="panel-head"><div><span className="panel-kicker">COMPONENT RETENTION</span><h2>How much structure remains?</h2></div><Activity size={18} className="panel-icon" /></div><div className="retention-chart">{resilience.data?.scenarios.map(scenario => <div className="retention-row" key={scenario.id}><span>{scenario.label}</span><div className="retention-track"><i style={{ width: `${((scenario.largestComponent ?? 0) / Math.max(resilience.data?.original.largestComponent ?? 1, 1)) * 100}%` }} /></div><strong>{pct(((scenario.largestComponent ?? 0) / Math.max(resilience.data?.original.largestComponent ?? 1, 1)) * 100)}</strong></div>)}</div></section><div className="resilience-grid">{resilience.data?.scenarios.map(scenario => <section className="panel resilience-card" key={scenario.id}><div className="scenario-label">{scenario.label}</div><div className="resilience-number">{number(scenario.largestComponent)}<span>largest component</span></div><div className="resilience-bars"><div><span>components</span><strong>{number(scenario.componentCount)}</strong></div><div><span>fragmentation</span><strong>{number(scenario.fragmentation)}×</strong></div></div><div className={`severity ${scenario.id === "random" ? "low" : "high"}`}>{scenario.id === "random" ? "random baseline" : "targeted stress"}</div></section>)}</div></>}
+          {section === "resilience" && (
+            <>
+              <SectionTitle
+                eyebrow="NETWORK RESILIENCE"
+                title="See what breaks the network first."
+                description="Switch between targeted hub attacks, bridge removals, and a random baseline to inspect severed links, isolated actors, and component fragmentation live on the graph."
+              />
+              <ResilienceView
+                data={resilience.data as any}
+                isPending={resilience.isPending}
+                isFetching={resilience.isFetching}
+                errorMessage={resilience.error?.message}
+                removalPercent={removalPercent}
+                onChangeRemovalPercent={setRemovalPercent}
+              />
+            </>
+          )}
 
           {section === "data" && <><SectionTitle eyebrow="DATA & UPLOADS" title="Bring a network into the lab." description="Upload an edge-list CSV with source and target columns. The app checks the relationships and creates a session analysis you can explore, simulate, and stress-test." /><div className="data-layout"><section className="panel upload-panel"><div className="upload-icon"><Upload size={22} /></div><h2>Upload a CSV edge list</h2><p>Required: <code>source</code> and <code>target</code>. Optional: <code>weight</code>, <code>interaction_type</code>, and <code>timestamp</code>. Quoted fields may contain commas or line breaks.</p><label className="upload-drop"><FileUp size={18} /><span>{upload.isPending ? "Checking and uploading…" : "Choose CSV file"}</span><input type="file" accept=".csv,text/csv" disabled={upload.isPending} onChange={event => uploadFile(event.target.files?.[0])} /></label>{upload.error && <div className="error-box">{upload.error.message}</div>}<div className="upload-checks"><span><ShieldCheck size={14} />Server-side checks</span><span><Database size={14} />Session-only analysis</span><span><BarChart3 size={14} />Immediate readout</span></div><p className="method-note">Uploads stay available in this browser tab while the server process is running. They are not saved as a permanent dataset.</p></section><section className="panel data-side-panel"><div className="panel-head"><div><span className="panel-kicker">ACTIVE DATASET</span><h2>{uploadResult?.filename ?? selectedMeta?.title}</h2></div><Database size={18} className="panel-icon" /></div>{uploadResult ? <><div className="metrics-grid mini"><Metric label="Nodes" value={number(uploadResult.nodeCount)} /><Metric label="Edges" value={number(uploadResult.edgeCount)} tone="teal" /><Metric label="Components" value={number(uploadResult.componentCount)} tone="warm" /></div><button className="secondary-button" onClick={() => { setInsight(""); insightMutation.mutate({ datasetId: activeDatasetId, question: `Read the uploaded file ${uploadResult.filename} using this context: ${uploadResult.context}`, context: uploadResult.context }); }} disabled={insightMutation.isPending}><Sparkles size={16} />{insightMutation.isPending ? "Reading network…" : "Generate upload insight"}</button></> : <div className="empty-state"><Database size={24} /><strong>Nothing uploaded in this session</strong><span>Your supplied datasets are already ready in the selector.</span></div>}</section></div></>}
         </div>
